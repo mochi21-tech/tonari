@@ -16,6 +16,7 @@ CLIモード:
 import asyncio
 import base64
 import binascii
+import hashlib
 import json
 import os
 import re
@@ -29,8 +30,13 @@ from pathlib import Path
 
 from fastapi import Depends, FastAPI, Header, HTTPException, Request
 from fastapi.middleware.cors import CORSMiddleware
-from fastapi.responses import FileResponse, JSONResponse
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel, Field
+import io
+import urllib.error
+import urllib.parse
+import urllib.request
+import wave
 
 BRIDGE_DIR = Path(__file__).parent / "bridge"
 BRIDGE_DIR.mkdir(exist_ok=True)
@@ -39,7 +45,7 @@ BRIDGE_DIR.mkdir(exist_ok=True)
 # 挙動が変わる修正を入れたら必ず日付を更新すること。
 # （過去に「ファイルは直っているが起動中のプロセスが古い」事故があり、
 #   pydanticが未知フィールドを黙って捨てるため気付けなかった）
-SERVER_VERSION = "2026-08-30"
+SERVER_VERSION = "2026-12-02"
 
 HOST = os.environ.get("COMPANION_HOST", "127.0.0.1")
 PORT = int(os.environ.get("COMPANION_PORT", "8000"))
@@ -53,6 +59,21 @@ MAX_TOTAL_DECODED_BYTES = 40 * 1024 * 1024  # リクエスト全体のデコー�
 # --- 応答待ち時間（クライアントの read timeout と整合させること） ---
 RESPONSE_TIMEOUT_SECONDS = 180
 POLL_INTERVAL_SECONDS = 0.5
+
+# --- 声（/voice・2026-09-18） ---
+# 同じ Mac の AivisSpeech（VOICEVOX 互換 HTTP）に文を渡して wav をもらい、アプリへ返す。
+# AivisSpeech の窓口は外に出さない。スマホが話す相手は今まで通りこのサーバーだけ。
+VOICE_URL = os.environ.get("COMPANION_VOICE_URL", "http://127.0.0.1:10101").rstrip("/")
+VOICE_SPEAKER = int(os.environ.get("COMPANION_VOICE_SPEAKER", "418983040"))  # 既定の話者 ID。自分の音声エンジンの話者 ID を環境変数で指定する
+VOICE_SPEED = float(os.environ.get("COMPANION_VOICE_SPEED", "1.2"))
+VOICE_MAX_CHARS = 3000  # これより長い返事は途中まで（クライアントの read timeout 190 秒に収める）
+VOICE_CHUNK_CHARS = 200  # 1 回の合成に渡す長さの目安（短い文はここまでまとめる・要求回数を抑える）
+VOICE_MAX_CHUNKS = 40  # 合成の回数の上限
+VOICE_DEADLINE_SECONDS = 150  # 1 要求の合成にかけてよい時間
+VOICE_MAX_WAV_BYTES = 30 * 1024 * 1024  # 音声エンジンからの応答の上限（Android 側と同じ 30MB）
+# 音声エンジンの窓口は同じ Mac（loopback）が前提。外に置くなら明示の許可が要る（Codex 9/18 指摘 13）
+VOICE_ALLOW_REMOTE = os.environ.get("COMPANION_VOICE_ALLOW_REMOTE", "") == "1"
+_voice_semaphore = asyncio.Semaphore(1)  # 合成は同時に 1 つ（Codex 9/18 指摘 10）
 
 # --- MIME 許可リスト（拡張子は固定マップから選ぶ。ユーザー入力を信用しない） ---
 ALLOWED_MIME_EXT = {
@@ -575,6 +596,8 @@ class CliRequest(BaseModel):
     effort: str | None = None
     request_id: str | None = None
     health_data: str | None = None
+    # アラームの一覧（2026-12-02）。アラームは端末の中にあるので、アプリが送信のたびに渡す。mcp_tools.py の list_alarms が読む
+    alarms: str | None = None
     # クライアント能力フラグ: trueなら result/result_parts を「未配達分のみ」で受け取れる
     # （undelivered_only対応。旧アプリはこのフィールドを送らないため従来形式=全文で返す）
     supports_undelivered_only: bool = False
@@ -610,6 +633,28 @@ _EFFORT_RE = re.compile(r"^[a-z]{1,16}$")
 CLI_TEMP_DIR = BRIDGE_DIR / "cli_temp"
 CLI_TEMP_DIR.mkdir(exist_ok=True)
 HEALTH_DATA_PATH = BRIDGE_DIR / "health_data.json"
+# アラームの一覧の受け渡し場所（mcp_tools.py と共有。名前を変えるなら両方）
+ALARMS_PATH = BRIDGE_DIR / "alarms.json"
+
+
+def _store_alarms(alarms: str | None) -> None:
+    """アプリが送信のたびに渡すアラームの一覧を、list_alarms（mcp_tools.py）が読む場所へ書く（2026-12-02）。
+
+    空の一覧（"alarms": []）も書く: 全部消えた後に、前の一覧が残らないように。
+    今回の送信で受け取れなかった（古いアプリ・アプリ側で一覧を取れなかった）・書けなかった時は、前の一覧を消す:
+    残すと list_alarms が古い一覧を「この返事が始まった時点の一覧」として返してしまう。
+    どちらに転んでも送信は止めない。
+    """
+    try:
+        if alarms is not None:
+            ALARMS_PATH.write_text(alarms, encoding="utf-8")
+            return
+    except Exception:
+        pass
+    try:
+        ALARMS_PATH.unlink(missing_ok=True)
+    except Exception:
+        pass
 _SESSION_LETTER_SENT_DIR = BRIDGE_DIR / "letter_sent"
 _SESSION_LETTER_SENT_DIR.mkdir(exist_ok=True)
 # show_image / request_permission の受け渡し場所（mcp_tools.py と共有。名前を変えるなら両方）
@@ -651,10 +696,17 @@ class _CliJob:
         self._agent_tool_use_ids: set[str] = set()
         self._included_context = False
         self._included_session_letter = False
+        # このジョブに載せた手紙の本文（compact 後にフックで読み戻すため Mac 側にも残す・2026-10-15）
+        self._session_letter_text: str = ""
         self.result_delivered = False
         self.request_id: str | None = None
         # このジョブを投げたクライアントがundelivered_only形式に対応しているか
         self.supports_undelivered_only = False
+        # show_image の配達台帳（2026-10-21）: tool_use で控え、tool_result が成功なら images に載せる。
+        # アプリがストリームを見られなかったターン（裏にいた・ポーリングが切れた・recovered）でも
+        # done / recovered の応答に同乗させて絵を届ける（10/20 に 2 枚置き去りになった）
+        self._pending_show_images: dict[str, dict] = {}
+        self.images: list[dict] = []
 
     def undelivered_texts(self) -> list[str]:
         """intermediate_messagesとして配達済みの分を除いた、未配達のassistantテキスト。
@@ -673,6 +725,198 @@ class _CliJob:
 
 
 _cli_jobs: dict[str, _CliJob] = {}
+
+
+def _image_id_for_path(path_str: str) -> str:
+    """mcp_tools.image_id_for と同じ計算（アプリの cliImageIdFor とも一致・CliImageIdTest が固定値で保証）"""
+    return hashlib.sha256(path_str.encode("utf-8")).hexdigest()[:32]
+
+
+def _collect_show_images(job: _CliJob, event: dict) -> None:
+    """show_image の配達台帳（2026-10-21）。assistant の tool_use で path/caption を控え、
+    対になる tool_result が成功（is_error でなく status:error でもない）なら job.images に載せる。
+    アプリは普段ストリームの tool_use → tool_result を見て取りに来るが、裏にいた・ポーリングが切れた
+    ターンではイベントを見られず、本文だけ recovered で届いて絵は置き去りになっていた（10/20 実例）。
+    /cli/stream の done 応答と /cli の recovered 応答にこの台帳を `images` として同乗させる。"""
+    try:
+        etype = event.get("type")
+        msg = event.get("message")
+        if not isinstance(msg, dict):
+            return  # message が文字列のイベント（system 等）は台帳に関係ない（11/1: ログに AttributeError が並んでいた）
+        content = msg.get("content", [])
+        if not isinstance(content, list):
+            return
+        if etype == "assistant":
+            for b in content:
+                if not isinstance(b, dict) or b.get("type") != "tool_use" or not b.get("id"):
+                    continue
+                if str(b.get("name", "")) not in ("mcp__companion__show_image", "show_image"):
+                    continue
+                inp = b.get("input") or {}
+                path = str(inp.get("path", "") or "")
+                if path:
+                    job._pending_show_images[str(b["id"])] = {"path": path, "caption": str(inp.get("caption", "") or "")}
+        elif etype == "user":
+            if not job._pending_show_images:
+                return
+            for b in content:
+                if not isinstance(b, dict) or b.get("type") != "tool_result":
+                    continue
+                pending = job._pending_show_images.pop(str(b.get("tool_use_id", "")), None)
+                if pending is None or b.get("is_error"):
+                    continue
+                rc = b.get("content")
+                if isinstance(rc, list):
+                    text = "".join(str(x.get("text", "")) for x in rc if isinstance(x, dict))
+                else:
+                    text = str(rc or "")
+                if '"status": "error"' in text or '"status":"error"' in text:
+                    continue
+                job.images.append({
+                    "image_id": _image_id_for_path(pending["path"]),
+                    "path": pending["path"],
+                    "caption": pending["caption"],
+                })
+    except Exception as e:
+        print(f"CLI SHOW_IMAGE LEDGER [{job.job_id}]: {e!r}", flush=True)
+
+
+# show_text（2026-10-17）: Mac 上の md/txt をカードで見せる道具。MCP 側（mcp_tools.py）は ok を返すだけで、
+# ここで stream-json の tool_use ブロックを show_html に書き換えてアプリへ流す（アプリは show_html として表示。アプリ側の変更なし）。
+SHOW_TEXT_EXTS = {".md", ".txt", ".markdown", ".text"}
+SHOW_TEXT_MAX_BYTES = 200 * 1024
+
+_SHOW_TEXT_STYLE = (
+    "<style>.st{font-family:sans-serif;font-size:15px;line-height:1.7;color:#222;padding:2px}"
+    ".st h3{font-size:16px;margin:12px 0 4px;padding:2px 8px;background:#2f4f3f;color:#fff;border-radius:4px}"
+    ".st h4{font-size:15px;margin:10px 0 2px;color:#2f4f3f}"
+    ".st p{margin:0 0 6px}.st ul,.st ol{margin:0 0 6px 1.4em;padding:0}.st li{margin:0 0 2px}"
+    ".st pre{font-size:12px;white-space:pre-wrap;background:#f3f1ea;padding:6px;border-radius:4px}"
+    ".st .num{color:#8a5a00;margin-right:.4em}</style>"
+)
+
+
+def _text_to_card_html(text: str, title: str = "") -> str:
+    """md/txt の本文を、show_html のカードで読める静的 HTML に整える。
+    見出し（#）・箇条書き（-・*）・番号付きの行（1. ）・コードブロック（```）・空行の段落だけを見る。表（|）とコードは <pre>。
+    それ以外の Markdown 記法は文字のまま。全部エスケープするので中身がタグとして動くことはない。"""
+    import html as _html
+    out: list[str] = []
+    in_code = False
+    code: list[str] = []
+    list_tag: str | None = None  # "ul" / "ol" / None
+    para: list[str] = []
+
+    def flush_para():
+        if para:
+            out.append("<p>" + "<br>".join(para) + "</p>")
+            para.clear()
+
+    def close_list():
+        nonlocal list_tag
+        if list_tag:
+            out.append(f"</{list_tag}>")
+            list_tag = None
+
+    for raw in text.splitlines():
+        line = raw.rstrip("\n")
+        if line.strip().startswith("```"):
+            flush_para(); close_list()
+            if in_code:
+                out.append("<pre>" + _html.escape("\n".join(code)) + "</pre>")
+                code = []
+                in_code = False
+            else:
+                in_code = True
+            continue
+        if in_code:
+            code.append(line)
+            continue
+        s = line.strip()
+        if not s:
+            flush_para(); close_list()
+            continue
+        if s.startswith("#"):
+            flush_para(); close_list()
+            level = len(s) - len(s.lstrip("#"))
+            body = _html.escape(s[level:].strip())
+            out.append(f"<h3>{body}</h3>" if level <= 1 else f"<h4>{body}</h4>")
+            continue
+        if s.startswith("|"):
+            flush_para(); close_list()
+            out.append("<pre>" + _html.escape(s) + "</pre>")
+            continue
+        if s.startswith(("- ", "* ", "・")):
+            flush_para()
+            if list_tag != "ul":
+                close_list(); out.append("<ul>"); list_tag = "ul"
+            out.append("<li>" + _html.escape(s[1:].strip() if s[0] != "・" else s[1:].strip()) + "</li>")
+            continue
+        m = re.match(r"^(\d{1,3})[.．)]\s*(.*)$", s)
+        if m:
+            flush_para()
+            if list_tag != "ol":
+                close_list(); out.append("<ol>"); list_tag = "ol"
+            out.append(f"<li><span class=\"num\">{m.group(1)}</span>" + _html.escape(m.group(2)) + "</li>")
+            continue
+        close_list()
+        para.append(_html.escape(s))
+    if in_code and code:
+        out.append("<pre>" + _html.escape("\n".join(code)) + "</pre>")
+    flush_para(); close_list()
+    head = f"<h3>{_html.escape(title)}</h3>" if title else ""
+    return _SHOW_TEXT_STYLE + "<div class=\"st\">" + head + "".join(out) + "</div>"
+
+
+def _load_show_text(path_str: str) -> tuple[str, str]:
+    """show_text の path を読む。戻り値は (本文, エラー文)。読めない時は本文が空でエラー文が入る。"""
+    try:
+        p = Path(path_str).expanduser()
+    except Exception:
+        return "", "path が読めません"
+    if not path_str or not p.is_file():
+        return "", f"ファイルがありません: {path_str}"
+    if p.suffix.lower() not in SHOW_TEXT_EXTS:
+        return "", f"対応していない種類です（md/txt のみ）: {p.suffix}"
+    try:
+        size = p.stat().st_size
+    except OSError:
+        return "", "ファイルの大きさが読めません"
+    if size > SHOW_TEXT_MAX_BYTES:
+        return "", f"大きすぎます（{size} bytes・上限 {SHOW_TEXT_MAX_BYTES}）"
+    try:
+        return p.read_text(encoding="utf-8", errors="replace"), ""
+    except OSError as e:
+        return "", f"読めません: {e}"
+
+
+def _rewrite_show_text_event(event: dict) -> int:
+    """assistant イベントの中の tool_use（name=show_text）を show_html に書き換える（その場で）。
+    戻り値は書き換えた個数。アプリは show_html の tool_use しか知らないので、ここで変換して流す。"""
+    if not isinstance(event, dict) or event.get("type") != "assistant":
+        return 0
+    content = (event.get("message") or {}).get("content")
+    if not isinstance(content, list):
+        return 0
+    n = 0
+    for b in content:
+        if not (isinstance(b, dict) and b.get("type") == "tool_use"):
+            continue
+        name = b.get("name") or ""
+        if name != "show_text" and not name.endswith("__show_text"):
+            continue
+        inp = b.get("input") if isinstance(b.get("input"), dict) else {}
+        path_str = str(inp.get("path", ""))
+        title = str(inp.get("title", "") or Path(path_str).name if path_str else "")
+        body, err = _load_show_text(path_str)
+        if err:
+            html_text = _SHOW_TEXT_STYLE + "<div class=\"st\"><p>（show_text）" + err.replace("<", "&lt;") + "</p></div>"
+        else:
+            html_text = _text_to_card_html(body, title)
+        b["name"] = name.replace("show_text", "show_html")
+        b["input"] = {"html": html_text, "title": title}
+        n += 1
+    return n
 
 
 def _is_subagent_event(event: dict) -> bool:
@@ -826,7 +1070,7 @@ def _build_cli_message(req: CliRequest, job: _CliJob, *, include_context: bool =
         # 手紙の直後に単独行の区切り線を置く。ログクリーナー(extract_thinking/rebuild_log_chunks)が
         # 「手紙だけを切除して後続のユーザーメッセージを残す」ための目印(2026-07-05)
         parts.append(f"[前のセッションからの手紙]\n{req.session_letter}")
-        # 終端マーカー(2026-07-05汎用記号---から誤爆しない専用の札に変更)
+        # 終端マーカー(2026-07-05: 汎用記号---から誤爆しない専用の札に変更)
         parts.append("[セッションレターここまで]")
 
     file_refs = []
@@ -901,6 +1145,11 @@ class _PersistentSession:
         # 定時の目覚め等）。以前は捨てていた＝「結果が返ってきたら報告します」のまま音沙汰なし、の正体。
         # アプリが GET /cli/inbox で取りに来て、取られた時点で /sync の二重防止台帳に載せる
         self._inbox: list[dict] = []
+        # 受信箱の画像台帳（2026-11-07）: ジョブが無いターン（背景作業の完了通知で起きた等）の show_image は
+        # どのジョブの台帳にも乗らず、本文だけ受信箱で届いて絵が置き去りになっていた（11/6 17:08・17:42 の 2 枚。
+        # server ログは INIT → INBOX "no active job" の並び）。_CliJob を台帳としてだけ流用し、
+        # _collect_show_images で tool_use/tool_result を見て、/cli/inbox の応答に images として同乗させる
+        self._inbox_ledger = _CliJob(f"inbox:{session_id[:8]}", session_id)
 
     def push_inbox(self, text: str, thinking: list[str]) -> None:
         self._inbox.append({"session_id": self.session_id, "text": text, "thinking": list(thinking), "at": time.time()})
@@ -912,6 +1161,11 @@ class _PersistentSession:
         for it in items:
             self.remember_realtime_text(it["text"])
         return items
+
+    def drain_inbox_images(self) -> list[dict]:
+        """受信箱の画像台帳を空にして返す（session_id 付き）。アプリは会話を session_id で引いて差し込む"""
+        items, self._inbox_ledger.images = self._inbox_ledger.images, []
+        return [{"session_id": self.session_id, **it} for it in items]
 
     def _on_result(self, job: "_CliJob", event: dict) -> bool:
         """result イベントの処理。戻り値 True=係待ちでジョブを開けたまま、False=閉じた。"""
@@ -973,6 +1227,20 @@ class _PersistentSession:
     @property
     def _letter_sent_marker(self) -> Path:
         return _SESSION_LETTER_SENT_DIR / f"{self.session_id}.sent"
+
+    @property
+    def _letter_text_path(self) -> Path:
+        return _SESSION_LETTER_SENT_DIR / f"{self.session_id}.md"
+
+    def _persist_letter_text(self, text: str) -> None:
+        """手紙の本文を印の隣に残す（2026-10-15）。
+        compact で要約されると手紙は会話から消えて読み直す元が無くなるので、
+        SessionStart(compact) のフック scripts/compact_letter_hook.py がこのファイルを原文のまま戻す。
+        印（.sent）と同じく消さない（10/15・溜めてよい）。"""
+        try:
+            self._letter_text_path.write_text(text, encoding="utf-8")
+        except OSError:
+            pass
 
     def _persist_letter_sent(self) -> None:
         """セッションレター送信済みをファイルに永続化する（プロセス再起動対策）。"""
@@ -1157,11 +1425,17 @@ class _PersistentSession:
             if job is None or job.done:
                 # ジョブが無い時の本人の発言は受信箱へ（2026-08-23）。係の結果を待ってからの報告が典型。
                 # 係由来(parent_tool_use_id)は本人ではないので受信箱にも入れない
-                if etype == "assistant" and not _is_subagent_event(event):
-                    texts, thinks = _split_assistant_event(event)
-                    if texts:
-                        self.push_inbox("\n\n".join(texts), thinks)
-                        print(f"CLI INBOX [{self.session_id[:8]}]: {len(texts)} text(s) queued (no active job)", flush=True)
+                if not _is_subagent_event(event):
+                    # show_image の台帳（2026-11-07）: tool_use と tool_result の両方を見る
+                    before = len(self._inbox_ledger.images)
+                    _collect_show_images(self._inbox_ledger, event)
+                    if len(self._inbox_ledger.images) > before:
+                        print(f"CLI INBOX IMAGE [{self.session_id[:8]}]: {self._inbox_ledger.images[-1]['path']} (no active job)", flush=True)
+                    if etype == "assistant":
+                        texts, thinks = _split_assistant_event(event)
+                        if texts:
+                            self.push_inbox("\n\n".join(texts), thinks)
+                            print(f"CLI INBOX [{self.session_id[:8]}]: {len(texts)} text(s) queued (no active job)", flush=True)
                 continue
 
             # サブエージェント由来のイベントは取り込まない（2026-08-23）。
@@ -1173,7 +1447,16 @@ class _PersistentSession:
                 job._subagent_events_dropped += 1
                 continue
 
+            # show_text → show_html に書き換えてから積む（アプリは show_html しか知らない・2026-10-17）
+            if etype == "assistant":
+                try:
+                    if _rewrite_show_text_event(event):
+                        print(f"CLI SHOW_TEXT [{self.session_id[:8]}]: rewrote to show_html", flush=True)
+                except Exception as e:
+                    print(f"CLI SHOW_TEXT [{self.session_id[:8]}]: rewrite failed: {e}", flush=True)
+
             job.add_event(event)
+            _collect_show_images(job, event)
 
             if etype == "user" and _event_launches_async_agent(event, job._agent_tool_use_ids):
                 # Agent ツールの tool_result「Async agent launched successfully」＝係を起こした印
@@ -1296,6 +1579,8 @@ async def cli_start(req: CliRequest):
         except Exception:
             pass
 
+    _store_alarms(req.alarms)
+
     if req.session_id not in _persistent_sessions:
         _persistent_sessions[req.session_id] = _PersistentSession(req.session_id)
     session = _persistent_sessions[req.session_id]
@@ -1335,6 +1620,9 @@ async def cli_start(req: CliRequest):
                 recovered_resp["result_parts"] = prev._assistant_texts
         if prev._thinking_texts:
             recovered_resp["thinking"] = prev._thinking_texts
+        if prev.images:
+            # 置き去りの絵も一緒に回収する（2026-10-21）
+            recovered_resp["images"] = prev.images
         return recovered_resp
 
     try:
@@ -1350,6 +1638,8 @@ async def cli_start(req: CliRequest):
             job._included_context = True
         if include_session_letter and req.session_letter:
             job._included_session_letter = True
+            job._session_letter_text = req.session_letter
+            session._persist_letter_text(req.session_letter)
         job.request_id = req.request_id
         job.supports_undelivered_only = req.supports_undelivered_only
         _cli_jobs[job_id] = job
@@ -1423,6 +1713,9 @@ async def cli_stream(job_id: str, after: int = -1):
                 response["result_parts"] = job._assistant_texts
         if job._thinking_texts:
             response["thinking"] = job._thinking_texts
+        if job.images:
+            # show_image の配達台帳（2026-10-21）。ストリームで取った分はアプリ側が image_id で弾く
+            response["images"] = job.images
         if job.error:
             response["error"] = job.error
         job.result_delivered = True
@@ -1450,6 +1743,133 @@ async def cli_image(image_id: str):
         if candidate.is_file():
             return FileResponse(str(candidate), media_type=media_type)
     raise HTTPException(status_code=404, detail="Image not found")
+
+
+# ---- 声: 文 → wav（2026-09-18。別の読み上げ用スクリプトの掃除と区切りをそのまま持ってきた） ----
+
+class VoiceRequest(BaseModel):
+    text: str = Field(..., max_length=20000)
+
+
+def _voice_clean(md: str) -> str:
+    """読み上げに向かない部分を落とす。コードの塊・表・パス風の記号・URL・見出し記号・装飾。"""
+    t = re.sub(r"```.*?```", "", md, flags=re.S)
+    t = "\n".join(l for l in t.splitlines() if not l.lstrip().startswith("|"))
+    t = re.sub(r"`([^`]*)`", lambda m: "" if re.search(r"[/\\]|\.\w{1,5}$|^-", m.group(1)) else m.group(1), t)
+    t = re.sub(r"\[([^\]]*)\]\([^)]*\)", r"\1", t)
+    t = re.sub(r"https?://\S+", "", t)
+    t = re.sub(r"^\s*(#{1,6}|[-*・]|\d+\.)\s*", "", t, flags=re.M)
+    t = re.sub(r"[*_~>]+", "", t)
+    t = re.sub(r"…+|\.{3,}", "、", t)
+    return re.sub(r"\n{2,}", "\n", t).strip()
+
+
+def _voice_chunks(t: str) -> list[str]:
+    """文ごとに区切り、短い文は VOICE_CHUNK_CHARS までまとめる。全体は VOICE_MAX_CHARS・回数は VOICE_MAX_CHUNKS で打ち切る。"""
+    t = t[:VOICE_MAX_CHARS]  # 句読点の無い長い一文でも上限を越えない
+    parts = [p.strip() for p in re.split(r"(?<=[。！？!?\n])", t) if p.strip()]
+    out: list[str] = []
+    cur = ""
+    for p in parts:
+        if cur and len(cur) + len(p) > VOICE_CHUNK_CHARS:
+            out.append(cur)
+            cur = ""
+            if len(out) >= VOICE_MAX_CHUNKS:
+                return out
+        cur = (cur + p) if cur else p
+    if cur and len(out) < VOICE_MAX_CHUNKS:
+        out.append(cur)
+    return out
+
+
+def _voice_url_is_local() -> bool:
+    host = (urllib.parse.urlsplit(VOICE_URL).hostname or "").lower()
+    return host in ("127.0.0.1", "localhost", "::1")
+
+
+def _voice_read_limited(resp, limit: int) -> bytes:
+    """応答を上限まで読む。越えたら捨てる（巨大応答でメモリを食い潰さない・Codex 9/18 指摘 11）。"""
+    length = resp.headers.get("Content-Length")
+    if length and int(length) > limit:
+        raise ValueError("voice response too large")
+    buf = bytearray()
+    while True:
+        chunk = resp.read(64 * 1024)
+        if not chunk:
+            break
+        buf.extend(chunk)
+        if len(buf) > limit:
+            raise ValueError("voice response too large")
+    return bytes(buf)
+
+
+def _voice_synth_one(text: str) -> bytes:
+    """AivisSpeech に 1 区切り渡して wav を受け取る（同期。呼ぶ側で to_thread）。"""
+    q = urllib.parse.urlencode({"text": text, "speaker": VOICE_SPEAKER})
+    with urllib.request.urlopen(urllib.request.Request(f"{VOICE_URL}/audio_query?{q}", method="POST"), timeout=20) as r:
+        aq = _voice_read_limited(r, 1024 * 1024)
+    d = json.loads(aq)
+    d["speedScale"] = VOICE_SPEED
+    req = urllib.request.Request(
+        f"{VOICE_URL}/synthesis?speaker={VOICE_SPEAKER}",
+        data=json.dumps(d).encode(),
+        headers={"Content-Type": "application/json"},
+        method="POST",
+    )
+    with urllib.request.urlopen(req, timeout=60) as r:
+        wav = _voice_read_limited(r, VOICE_MAX_WAV_BYTES)
+    if wav[:4] != b"RIFF":
+        raise ValueError("voice response is not wav")
+    return wav
+
+
+def _voice_synth_all(chunks: list[str]) -> bytes:
+    """区切りごとに合成して 1 本の wav に繋ぐ（形式は AivisSpeech が返す通り・同じ設定なので揃う）。"""
+    out = io.BytesIO()
+    writer = None
+    total = 0
+    for c in chunks:
+        with wave.open(io.BytesIO(_voice_synth_one(c)), "rb") as r:
+            if writer is None:
+                writer = wave.open(out, "wb")
+                writer.setparams(r.getparams())
+            frames = r.readframes(r.getnframes())
+            total += len(frames)
+            if total > VOICE_MAX_WAV_BYTES:
+                break
+            writer.writeframes(frames)
+    if writer is None:
+        return b""
+    writer.close()
+    return out.getvalue()
+
+
+@app.post("/voice", dependencies=[Depends(require_token)])
+async def voice(req: VoiceRequest):
+    """文をサーバーの声（AivisSpeech）で wav にして返す。
+    204 = 読む所が無い／503 = 声の窓口が寝ている（アプリは端末の音声合成へ落とす）。"""
+    if not _voice_url_is_local() and not VOICE_ALLOW_REMOTE:
+        raise HTTPException(status_code=503, detail="voice engine must be local (set COMPANION_VOICE_ALLOW_REMOTE=1 to allow)")
+    text = _voice_clean(req.text or "")
+    chunks = _voice_chunks(text)
+    if not chunks:
+        return Response(status_code=204)
+    try:
+        await asyncio.to_thread(urllib.request.urlopen, f"{VOICE_URL}/version", timeout=1)
+    except Exception:
+        raise HTTPException(status_code=503, detail="voice engine unavailable")
+    try:
+        async with _voice_semaphore:
+            data = await asyncio.wait_for(asyncio.to_thread(_voice_synth_all, chunks), timeout=VOICE_DEADLINE_SECONDS)
+    except asyncio.TimeoutError:
+        raise HTTPException(status_code=504, detail="voice synthesis timed out")
+    except urllib.error.HTTPError as e:
+        raise HTTPException(status_code=502, detail=f"voice engine error: {e.code}")
+    except Exception as e:
+        raise HTTPException(status_code=502, detail=f"voice engine error: {e.__class__.__name__}")
+    if not data:
+        return Response(status_code=204)
+    return Response(content=data, media_type="audio/wav")
 
 
 def _list_pending_permissions() -> list[dict]:
@@ -1496,9 +1916,12 @@ async def cli_inbox():
     """受信箱（2026-08-23）。ジョブが無い時に本人が話した分を全セッション分まとめて返し、空にする。
     アプリはチャット画面表示中・CLIモードの間だけ数秒おきに取りに来る。取られた分は /sync の二重防止台帳に載る"""
     messages: list[dict] = []
+    images: list[dict] = []
     for session in list(_persistent_sessions.values()):
         messages.extend(session.drain_inbox())
-    return {"messages": messages}
+        images.extend(session.drain_inbox_images())
+    # images（2026-11-07）: ジョブの無いターンの show_image。古いアプリは messages だけ読むので足しても壊れない
+    return {"messages": messages, "images": images}
 
 
 @app.post("/cli/permission/{perm_id}", dependencies=[Depends(require_token)])
@@ -1704,8 +2127,71 @@ async def _shutdown_sessions():
     _persistent_sessions.clear()
 
 
+class _TeeLog:
+    """標準出力・標準エラーを画面とファイル（server/log/server_YYYYMMDD.log）の両方へ流す。
+    2026-10-25: 10/24 12:39 の絵が届かなかった原因を翌朝ログで読もうとして、
+    print が画面にしか残っていなかったため。日付はその行を書く時刻で決める（日跨ぎで自動で次の日のファイルへ）。"""
+
+    def __init__(self, stream, log_dir: Path):
+        self._stream = stream
+        self._dir = log_dir
+        self._dir.mkdir(parents=True, exist_ok=True)
+        self._day = None
+        self._fh = None
+
+    def _file(self):
+        day = time.strftime("%Y%m%d")
+        if day != self._day:
+            if self._fh:
+                try:
+                    self._fh.close()
+                except Exception:
+                    pass
+            self._fh = open(self._dir / f"server_{day}.log", "a", encoding="utf-8", errors="replace")
+            self._day = day
+        return self._fh
+
+    def write(self, s):
+        try:
+            self._stream.write(s)
+        except Exception:
+            pass
+        try:
+            fh = self._file()
+            # print は本文と改行を別々に write してくるので、行頭の時だけ時刻を付ける
+            if s and getattr(self, "_at_line_start", True) and s != "\n":
+                fh.write(time.strftime("%H:%M:%S "))
+            # 認証トークンはファイルに残さない（2026-12-02）: 起動時の表示は画面にだけ出す。
+            # ログは困った時に人へ渡す事があるので、渡した先でそのまま接続に使える値を入れない
+            fh.write(s.replace(TOKEN, "（画面にだけ表示）") if TOKEN and isinstance(s, str) else s)
+            if s:
+                self._at_line_start = s.endswith("\n")
+            fh.flush()
+        except Exception:
+            pass
+
+    def flush(self):
+        try:
+            self._stream.flush()
+        except Exception:
+            pass
+        if self._fh:
+            try:
+                self._fh.flush()
+            except Exception:
+                pass
+
+    def __getattr__(self, name):
+        return getattr(self._stream, name)
+
+
 if __name__ == "__main__":
     import uvicorn
+
+    _log_dir = Path(__file__).resolve().parent / "log"
+    sys.stdout = _TeeLog(sys.stdout, _log_dir)
+    sys.stderr = _TeeLog(sys.stderr, _log_dir)
+    print(f"log: {_log_dir}/server_YYYYMMDD.log")
 
     print("=" * 60)
     print(f"Companion Local Server (version {SERVER_VERSION}) listening on http://{HOST}:{PORT}")

@@ -26,6 +26,10 @@ from mcp.types import TextContent, Tool
 
 BRIDGE_DIR = Path(os.environ.get("COMPANION_BRIDGE_DIR", ""))
 HEALTH_DATA_PATH = BRIDGE_DIR / "health_data.json" if BRIDGE_DIR.name else None
+# アラームの一覧（2026-12-02）。アプリが送信のたびに server.py へ渡し、server.py がここへ書く（名前を変えるなら両方）
+ALARMS_PATH = BRIDGE_DIR / "alarms.json" if BRIDGE_DIR.name else None
+# 一覧は送信の時点の写しなので、その事を結果に添える
+ALARMS_SNAPSHOT_NOTE = "この返事が始まった時点の一覧です。この返事の中で設定・削除した分は入っていません"
 
 # show_image: Mac側の画像を bridge/images/ にコピーし、アプリが GET /cli/image/{id} で取りに来る。
 # id は「呼び出し時の path 文字列」の sha256 先頭32桁。アプリ側も同じ計算で id を出す（server.py側の注入不要）
@@ -67,7 +71,7 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="forget",
-            description="大切なことから記憶を削除する。不要になった情報や古くなった情報を消す時に使う。",
+            description="大切なことから記憶を削除する。",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -81,7 +85,7 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="update_memory",
-            description="大切なことの既存の記憶を更新する。内容を修正・追記したい時に使う。",
+            description="大切なことの既存の記憶を更新する。",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -99,7 +103,7 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="write_diary",
-            description="日記を書いてローカルに保存する。一日を振り返って記録したい時に使う。",
+            description="日記を書いてローカルに保存する。",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -117,13 +121,13 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="write_session_letter",
-            description="次のセッションの自分に宛てたセッションレター（引き継ぎの手紙）を書いて保存する。会話が長くなった時や、大事な文脈を次に引き継ぎたい時に使う。",
+            description="次のセッションの自分に宛てたセッションレター（引き継ぎの手紙）を書いて保存する。",
             inputSchema={
                 "type": "object",
                 "properties": {
                     "content": {
                         "type": "string",
-                        "description": "セッションレターの内容。ユーザーの状態、気にかけるべきこと、未完の話題、次のセッションで取るべき態度を含める",
+                        "description": "セッションレターの本文",
                     },
                 },
                 "required": ["content"],
@@ -131,7 +135,7 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="set_alarm",
-            description="アラームを設定する（一回きり）。minutes（n分後）かdatetime（日時指定）のどちらかを指定する。mode=notifyは指定時刻にlabelがアラーム通知される。mode=aiは指定時刻にあなた（AI）へアラームメッセージが届き、あなた自身の言葉でユーザーに声をかけられる（起こしてほしい等の依頼向き）。",
+            description="アラームを設定する（一回きり）。minutes（n分後）かdatetime（日時指定）のどちらかを指定する。mode=notifyは指定時刻にlabelがアラーム通知される。mode=aiは指定時刻にあなた（AI）へアラームメッセージが届き、あなた自身の言葉でユーザーに声をかけられる。mode=callは指定時刻にアプリが着信画面を出して鳴らす（AIからの電話・labelが発信の理由として履歴に残る）。",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -149,11 +153,34 @@ async def list_tools() -> list[Tool]:
                     },
                     "mode": {
                         "type": "string",
-                        "enum": ["notify", "ai"],
-                        "description": "notify=通知のみ（既定）/ ai=AIが自分の言葉でメッセージを送る",
+                        "enum": ["notify", "ai", "call"],
+                        "description": "notify=通知のみ（既定）/ ai=AIが自分の言葉でメッセージを送る / call=着信画面を出して鳴らす（AIからの電話）",
+                    },
+                    # 届ける会話（2026-12-02）。説明はアプリの ClaudeApiClient.kt と同じ文。実際の登録はアプリが tool_use から行う
+                    "avoid_this_conversation": {
+                        "type": "boolean",
+                        "description": "mode=aiの時だけ。trueにすると、時刻になった時にこの会話がまだいちばん新しい会話なら、新しい会話を作ってそこへアラームメッセージが届く（もう別の会話がいちばん新しければ、その会話へ届く）。新しい会話に、この会話のやりとりは引き継がれない。既定はfalse（その時いちばん新しい会話へ届く）",
                     },
                 },
                 "required": ["label"],
+            },
+        ),
+        Tool(
+            name="start_call",
+            # 道具の説明には「どういう道具か」だけを書く。使い方や返事の長さの指示は入れない（2026-11-14）
+            description="今すぐユーザーに電話をかける（AIからの電話）。アプリが着信画面を出して鳴らし、出る／出ないをユーザーが選ぶ。出れば声で会話になる（出たユーザーが先に話し、その声が文字で届く。あなたの返事は読み上げられる）。出なければ不在着信の札がチャットに残る。",
+            # 2026-11-14: 発信の理由（reason）は外した。出た方（ユーザー）が先に話し、用件は AI が声で伝える
+            inputSchema={
+                "type": "object",
+                "properties": {},
+            },
+        ),
+        Tool(
+            name="end_call",
+            description="通話中の電話を切る。最後の返事を読み終えてから切れ、チャットに「通話 m:ss」の札が残る。",
+            inputSchema={
+                "type": "object",
+                "properties": {},
             },
         ),
         Tool(
@@ -174,8 +201,16 @@ async def list_tools() -> list[Tool]:
             },
         ),
         Tool(
+            name="list_alarms",
+            description="設定中のアラーム一覧（id・時刻・label・mode）を取得する。一覧は、この返事が始まった時点のもの。",
+            inputSchema={
+                "type": "object",
+                "properties": {},
+            },
+        ),
+        Tool(
             name="show_html",
-            description="HTMLまたはSVGをユーザーの画面にカードとして表示する。図解・表・カード・SVGの絵など、文章より視覚的に伝えたい時に使う。JavaScriptと外部リソースの読み込みは動作しない（静的なHTML/CSS/SVGのみ）。",
+            description="HTMLまたはSVGをユーザーの画面にカードとして表示する。JavaScriptと外部リソースの読み込みは動作しない（静的なHTML/CSS/SVGのみ）。",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -192,8 +227,26 @@ async def list_tools() -> list[Tool]:
             },
         ),
         Tool(
+            name="show_text",
+            description="このMac上のテキストファイル（md/txt）をユーザーの画面にカードとして表示する。見出し（#）・箇条書き・番号付きの行・コードブロックを整えて表示する。200KBまで。",
+            inputSchema={
+                "type": "object",
+                "properties": {
+                    "path": {
+                        "type": "string",
+                        "description": "テキストファイルの絶対パス（.md または .txt）",
+                    },
+                    "title": {
+                        "type": "string",
+                        "description": "カードの題名（任意。省略するとファイル名）",
+                    },
+                },
+                "required": ["path"],
+            },
+        ),
+        Tool(
             name="show_image",
-            description="このMac上の画像ファイルをユーザーのスマホ画面に表示する（チャットに画像バブルとして届く）。描いた絵や撮ったスナップショットを見せたい時に使う。対応: jpg/png/gif/webp、12MBまで。",
+            description="このMac上の画像ファイルをユーザーのスマホ画面に表示する（チャットに画像バブルとして届く）。対応: jpg/png/gif/webp、12MBまで。",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -211,7 +264,7 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="request_permission",
-            description="（内部用）Claude Codeのツール実行承認をユーザーのスマホに問い合わせる。--permission-prompt-tool から自動で呼ばれる。会話の中で直接呼ばないこと。",
+            description="（内部用）Claude Codeのツール実行承認をユーザーのスマホに問い合わせる。--permission-prompt-tool から自動で呼ばれる道具で、会話の中から呼ぶためのものではない。",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -224,7 +277,7 @@ async def list_tools() -> list[Tool]:
         ),
         Tool(
             name="get_sleep_events",
-            description="睡眠データを取得する。ユーザーの就寝・起床イベントや睡眠の深さ（浅い睡眠/深い睡眠/REM）を確認して、睡眠の状態を把握する。日記に書く時や、おはようの声かけに使う。",
+            description="睡眠データを取得する。ユーザーの就寝・起床イベントや睡眠の深さ（浅い睡眠/深い睡眠/REM）が分かる。",
             inputSchema={
                 "type": "object",
                 "properties": {
@@ -267,9 +320,24 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     if name == "cancel_alarm":
         return _ok(action="cancel_alarm")
 
+    if name == "list_alarms":
+        return _list_alarms()
+
+    if name == "start_call":
+        # 着信画面を出すのはアプリ（tool_use イベントを見て）。ここでは受け付けた印だけ返す
+        return _ok(action="start_call")
+
+    if name == "end_call":
+        return _ok(action="end_call")
+
     if name == "show_html":
         # 実際のカード挿入はアプリがtool_useイベントから行う。htmlは大きいのでエコーしない
         return _ok(action="show_html", title=arguments.get("title", ""))
+
+    if name == "show_text":
+        # カードへの変換と挿入は server.py（_rewrite_show_text_event）が tool_use イベントを書き換えて行う。
+        # ここでは読めるかだけ確かめて返す（読めなければ error。アプリには server 側がエラー文のカードを流す）
+        return _show_text(arguments.get("path", ""), arguments.get("title", ""))
 
     if name == "show_image":
         return _show_image(arguments.get("path", ""), arguments.get("caption", ""))
@@ -290,8 +358,43 @@ async def call_tool(name: str, arguments: dict) -> list[TextContent]:
     return [TextContent(type="text", text=json.dumps({"error": f"unknown tool: {name}"}, ensure_ascii=False))]
 
 
+def _list_alarms() -> list[TextContent]:
+    """アプリが送信のたびに渡してくる一覧（server.py が alarms.json に書く）を返す。まだ受け取っていなければ error。"""
+    if ALARMS_PATH and ALARMS_PATH.exists():
+        try:
+            data = json.loads(ALARMS_PATH.read_text(encoding="utf-8"))
+            if isinstance(data, dict) and isinstance(data.get("alarms"), list):
+                data["snapshot"] = ALARMS_SNAPSHOT_NOTE
+                return [TextContent(type="text", text=json.dumps(data, ensure_ascii=False))]
+        except Exception:
+            pass
+    return _error("アラームの一覧をまだ受け取っていません（アプリの更新が必要か、まだ 1 度も送信されていません）")
+
+
 def _error(message: str) -> list[TextContent]:
     return [TextContent(type="text", text=json.dumps({"status": "error", "message": message}, ensure_ascii=False))]
+
+
+TEXT_EXTS = {".md", ".txt", ".markdown", ".text"}
+TEXT_MAX_BYTES = 200 * 1024
+
+
+def _show_text(path_str: str, title: str) -> list[TextContent]:
+    """show_text: 読めるかだけ確かめる。変換は server.py 側。"""
+    if not path_str:
+        return _error("path が空です")
+    p = Path(path_str).expanduser()
+    if not p.is_file():
+        return _error(f"ファイルがありません: {path_str}")
+    if p.suffix.lower() not in TEXT_EXTS:
+        return _error(f"対応していない種類です（md/txt のみ）: {p.suffix}")
+    try:
+        size = p.stat().st_size
+    except OSError:
+        return _error("ファイルの大きさが読めません")
+    if size > TEXT_MAX_BYTES:
+        return _error(f"大きすぎます（{size} bytes・上限 {TEXT_MAX_BYTES}）")
+    return _ok(action="show_text", path=str(p), title=title or p.name, bytes=size)
 
 
 def _show_image(path_str: str, caption: str) -> list[TextContent]:
